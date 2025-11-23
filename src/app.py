@@ -17,11 +17,17 @@ import subprocess
 import tempfile
 import shutil
 import logging
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.base import MIMEBase
+from email import encoders
 from dify_client import DifyClient
 from database import Database
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from passlib.hash import pbkdf2_sha256
 from functools import wraps
+from dotenv import load_dotenv
 # 导入python-docx库用于docx文件生成
 from docx import Document
 from docx.shared import Inches, Pt
@@ -212,6 +218,117 @@ app = Flask(
 app.config['UPLOAD_FOLDER'] = os.path.join(PROJECT_ROOT, 'static', 'uploads')
 app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024  # 10MB
 app.config['SECRET_KEY'] = 'your_secret_key_here'  # 用于session加密的密钥
+
+# 加载环境变量（优先加载 config/.env，如果不存在则使用默认环境）
+try:
+    env_path = os.path.join(PROJECT_ROOT, 'config', '.env')
+    load_dotenv(env_path)
+except Exception as e:
+    logger.warning(f"加载环境变量文件失败，使用系统环境变量: {e}")
+
+# 邮件配置（从环境变量读取）
+app.config['MAIL_SERVER'] = os.getenv('MAIL_SERVER', 'smtp.qq.com')
+app.config['MAIL_PORT'] = int(os.getenv('MAIL_PORT', '587'))
+app.config['MAIL_USE_TLS'] = str(os.getenv('MAIL_USE_TLS', 'True')).lower() == 'true'
+app.config['MAIL_USERNAME'] = os.getenv('MAIL_USERNAME', '')
+app.config['MAIL_PASSWORD'] = os.getenv('MAIL_PASSWORD', '')
+app.config['MAIL_DEFAULT_SENDER'] = os.getenv('MAIL_DEFAULT_SENDER', app.config['MAIL_USERNAME'])
+
+def send_candidate_report_email(report: dict, to_email: str, attachments: list = None):
+    """发送候选人报告邮件到指定收件人
+    Args:
+        report: 候选人报告字典
+        to_email: 收件人邮箱
+        attachments: 可选，附件文件路径列表
+    Raises:
+        Exception: 发送失败时抛出异常
+    """
+    mail_server = app.config.get('MAIL_SERVER')
+    mail_port = app.config.get('MAIL_PORT')
+    mail_use_tls = app.config.get('MAIL_USE_TLS')
+    mail_username = app.config.get('MAIL_USERNAME')
+    mail_password = app.config.get('MAIL_PASSWORD')
+    mail_sender = app.config.get('MAIL_DEFAULT_SENDER') or mail_username
+
+    if not (mail_server and mail_port and mail_username and mail_password and mail_sender):
+        raise RuntimeError('邮件配置不完整，请检查环境变量：MAIL_SERVER/MAIL_PORT/MAIL_USERNAME/MAIL_PASSWORD/MAIL_DEFAULT_SENDER')
+
+    subject = f"候选人报告：{report.get('candidate_name', '未知')}"
+
+    # 提取附件文件名用于邮件正文展示
+    attachments_names = [os.path.basename(a) for a in (attachments or []) if a]
+
+    # 文本内容
+    text_body = (
+        f"候选人：{report.get('candidate_name', '未知')}\n"
+        f"目标岗位：{report.get('target_position', '未知')}\n"
+        f"综合评分：{report.get('score', 0)}\n"
+        f"初筛结果：{report.get('screening_result', '未知')}\n\n"
+        f"核心优势：\n{report.get('core_advantages', '')}\n\n"
+        f"主要风险：\n{report.get('main_risks', '')}\n\n"
+        f"完整报告：请查看附件\n"
+    )
+    if attachments_names:
+        text_body += "附件列表：\n" + "\n".join([f"- {name}" for name in attachments_names]) + "\n"
+
+    # HTML内容
+    attachments_html = ""
+    if attachments_names:
+        attachments_html = "<p><strong>附件列表：</strong></p><ul>" + "".join([f"<li>{name}</li>" for name in attachments_names]) + "</ul>"
+
+    html_body = f"""
+    <html>
+      <body>
+        <h3>候选人报告</h3>
+        <p><strong>候选人：</strong>{report.get('candidate_name', '未知')}</p>
+        <p><strong>目标岗位：</strong>{report.get('target_position', '未知')}</p>
+        <p><strong>综合评分：</strong>{report.get('score', 0)}</p>
+        <p><strong>初筛结果：</strong>{report.get('screening_result', '未知')}</p>
+        <hr />
+        <p><strong>核心优势：</strong></p>
+        <div style="white-space: pre-wrap;">{report.get('core_advantages', '').replace('\n', '<br/>')}</div>
+        <p><strong>主要风险：</strong></p>
+        <div style="white-space: pre-wrap;">{report.get('main_risks', '').replace('\n', '<br/>')}</div>
+        <p><strong>完整报告：</strong>请查看附件。</p>
+        {attachments_html}
+      </body>
+    </html>
+    """
+
+    msg = MIMEMultipart('alternative')
+    msg['Subject'] = subject
+    msg['From'] = mail_sender
+    msg['To'] = to_email
+    msg.attach(MIMEText(text_body, 'plain', 'utf-8'))
+    msg.attach(MIMEText(html_body, 'html', 'utf-8'))
+
+    # 添加附件（如果提供）
+    if attachments:
+        for path in attachments:
+            try:
+                if not path:
+                    continue
+                filename = os.path.basename(path)
+                with open(path, 'rb') as f:
+                    part = MIMEBase('application', 'octet-stream')
+                    part.set_payload(f.read())
+                encoders.encode_base64(part)
+                part.add_header('Content-Disposition', f'attachment; filename="{filename}"')
+                msg.attach(part)
+            except Exception as e:
+                raise RuntimeError(f"附件添加失败: {path}, 错误: {e}")
+
+    server = smtplib.SMTP(mail_server, mail_port)
+    try:
+        if mail_use_tls:
+            server.starttls()
+        server.login(mail_username, mail_password)
+        server.sendmail(mail_sender, [to_email], msg.as_string())
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
 
 # 配置登录管理器
 login_manager = LoginManager()
@@ -900,6 +1017,59 @@ def get_candidate_report(report_id):
             return jsonify({'error': '无权访问此报告'}), 403
     report = db.get_candidate_report(report_id)
     if report:
+        # 可选：通过查询参数触发邮件发送，例如 ?send_email=1&to=xxx@qq.com&attachment=path1&attachment=path2
+        send_flag = str(request.args.get('send_email', '0')).lower() in ('1', 'true', 'yes')
+        to_email = request.args.get('to') or request.args.get('to_email')
+        email_status = None
+        if send_flag:
+            if not to_email:
+                return jsonify({'error': '缺少收件人邮箱参数 to/to_email'}), 400
+            # 收集附件参数（支持多值）
+            attachments = request.args.getlist('attachment') or []
+            # 兼容单值别名
+            single_attach = request.args.get('attach') or request.args.get('file')
+            if single_attach:
+                attachments.append(single_attach)
+
+            # 在调用发送前进行附件校验与规范化
+            validated_attachments = []
+            invalid_attachments = []
+            for p in attachments:
+                if not p:
+                    continue
+                try:
+                    # 允许相对路径，统一规范化为绝对路径
+                    ap = p
+                    if not os.path.isabs(ap):
+                        ap = os.path.join(PROJECT_ROOT, ap)
+                    ap = os.path.normpath(ap)
+                    if not os.path.isfile(ap):
+                        invalid_attachments.append({'path': p, 'reason': '文件不存在或不是常规文件'})
+                    else:
+                        validated_attachments.append(ap)
+                except Exception as e:
+                    invalid_attachments.append({'path': p, 'reason': f'路径解析错误: {e}'})
+
+            if invalid_attachments:
+                return jsonify({
+                    'error': '附件校验失败',
+                    'invalid_attachments': invalid_attachments
+                }), 400
+
+            try:
+                send_candidate_report_email(report, to_email, attachments=validated_attachments)
+                email_status = {
+                    'success': True,
+                    'to': to_email,
+                    'has_attachments': len(validated_attachments) > 0,
+                    'attachments': [os.path.basename(a) for a in validated_attachments]
+                }
+            except Exception as e:
+                logger.error(f"发送候选人报告邮件失败: {e}")
+                return jsonify({'error': f'邮件发送失败: {e}'}), 500
+        # 返回报告，若触发了邮件发送则附带状态
+        if email_status:
+            return jsonify({'report': report, 'email_status': email_status})
         return jsonify(report)
     else:
         return jsonify({'error': '报告不存在'}), 404
